@@ -2,22 +2,42 @@
 .needs <test>
 
 import {beforeAll, beforeEach, afterEach, afterAll, describe, it, itSkip, fix, getFixture, assertEqual, assertTrue, summary} from "ATest" under test;
+import {af_tui} from "src/mod";
 
 class HookState {
-    mutable bool beforeAllRan = false;
-    mutable int beforeEachCount = 0;
-    mutable int afterEachCount = 0;
-    mutable bool afterAllRan = false;
+    bool beforeAllRan;
+    int beforeEachCount;
+    int afterEachCount;
+    bool afterAllRan;
 
     fn init() -> Self {
+        my.reset();
         return my;
+    };
+
+    fn reset() -> void {
+        my.beforeAllRan = false;
+        my.beforeEachCount = 0;
+        my.afterEachCount = 0;
+        my.afterAllRan = false;
     };
 };
 
+mutable HookState sharedHookState = NULL;
+
+fn hookState() -> HookState {
+    if sharedHookState == NULL {
+        sharedHookState = new HookState();
+    };
+    return sharedHookState;
+};
+
 fn main() -> int {
-    test.fix("hookState", fn () {
-        return new HookState();
+    test.fix("hookState", fn () -> HookState {
+        return hookState();
     });
+
+    hookState().reset();
 
     test.describe("Hooks and fixtures", fn () {
         test.beforeAll(fn () {
@@ -47,16 +67,17 @@ fn main() -> int {
             test.assertEqual(state.afterEachCount, 0);
         });
 
-        test.itSkip("unimplemented behavior", "demonstration");
-    });
-
-    test.describe("Simple assertions", fn () {
-        test.it("compares strings", fn () {
-            test.assertTrue(`aflat` == `aflat`);
+        test.it("accumulates across tests", fn () {
+            HookState state = test.getFixture("hookState");
+            test.assertEqual(state.beforeEachCount, 2);
+            test.assertEqual(state.afterEachCount, 1);
         });
 
+        test.itSkip("unimplemented behavior", "demonstration");
+    });
+    test.describe("Library function", fn () {
         test.it("adds numbers", fn () {
-            test.assertEqual(2 + 2, 4);
+            test.assertEqual(af_tui(1, 2), 3);
         });
     });
 
