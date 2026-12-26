@@ -1,83 +1,248 @@
 .needs <std>
 .needs <test>
 
-import {beforeAll, beforeEach, afterEach, afterAll, describe, it, itSkip, fix, getFixture, assertEqual, assertTrue, summary} from "ATest" under test;
-import {af_tui} from "src/mod";
+import {describe, it, assertEqual, assertTrue, summary} from "ATest" under test;
+import Terminal from "../mod";
+import Screen from "../mod";
+import Style from "../mod";
+import InputParser from "../mod";
+import KeyEvent from "../mod";
+import KeyKind from "../mod";
+import Termios from "../mod";
+import uni_string from "uni_string";
 
-class HookState {
-    bool beforeAllRan;
-    int beforeEachCount;
-    int afterEachCount;
-    bool afterAllRan;
-
-    fn init() -> Self {
-        my.reset();
-        return my;
-    };
-
-    fn reset() -> void {
-        my.beforeAllRan = false;
-        my.beforeEachCount = 0;
-        my.afterEachCount = 0;
-        my.afterAllRan = false;
-    };
+fn byteAt(immutable adr buf, const i32 i) -> i32 {
+    adr p = buf + i;
+    const u8 b = p as u8;
+    return b as wrap i32;
 };
 
-mutable HookState sharedHookState = NULL;
-
-fn hookState() -> HookState {
-    if sharedHookState == NULL {
-        sharedHookState = new HookState();
-    };
-    return sharedHookState;
+fn nextKind(immutable InputParser p) -> KeyKind {
+    const KeyEvent ev = p.nextEvent();
+    return ev.kind;
 };
 
 fn main() -> int {
-    test.fix("hookState", fn () -> HookState {
-        return hookState();
+    test.describe("InputParser plain bytes", fn () {
+        test.it("parses ordinary characters", fn () {
+            InputParser p = new InputParser();
+            p.feedStr("ab");
+            KeyEvent first = p.nextEvent();
+            test.assertEqual(KeyKind.Char, first.kind);
+            test.assertEqual(97, first.code);
+            KeyEvent second = p.nextEvent();
+            test.assertEqual(KeyKind.Char, second.kind);
+            test.assertEqual(98, second.code);
+            test.assertEqual(KeyKind.None, nextKind(p));
+        });
+
+        test.it("parses Enter, Tab and both Backspace bytes", fn () {
+            InputParser p = new InputParser();
+            p.feed(13);
+            p.feed(9);
+            p.feed(127);
+            p.feed(8);
+            test.assertEqual(KeyKind.Enter, nextKind(p));
+            test.assertEqual(KeyKind.Tab, nextKind(p));
+            test.assertEqual(KeyKind.Backspace, nextKind(p));
+            test.assertEqual(KeyKind.Backspace, nextKind(p));
+        });
+
+        test.it("parses Ctrl+letter and reports the letter", fn () {
+            InputParser p = new InputParser();
+            p.feed(3); // Ctrl-C
+            p.feed(1); // Ctrl-A
+            KeyEvent c = p.nextEvent();
+            test.assertEqual(KeyKind.Ctrl, c.kind);
+            test.assertEqual(99, c.code);
+            KeyEvent a = p.nextEvent();
+            test.assertEqual(KeyKind.Ctrl, a.kind);
+            test.assertEqual(97, a.code);
+        });
     });
 
-    hookState().reset();
-
-    test.describe("Hooks and fixtures", fn () {
-        test.beforeAll(fn () {
-            HookState state = test.getFixture("hookState");
-            state.beforeAllRan = true;
+    test.describe("InputParser escape sequences", fn () {
+        test.it("parses CSI arrows", fn () {
+            InputParser p = new InputParser();
+            p.feedStr("\e[A");
+            p.feedStr("\e[B");
+            p.feedStr("\e[C");
+            p.feedStr("\e[D");
+            test.assertEqual(KeyKind.Up, nextKind(p));
+            test.assertEqual(KeyKind.Down, nextKind(p));
+            test.assertEqual(KeyKind.Right, nextKind(p));
+            test.assertEqual(KeyKind.Left, nextKind(p));
         });
 
-        test.beforeEach(fn () {
-            HookState state = test.getFixture("hookState");
-            state.beforeEachCount = state.beforeEachCount + 1;
+        test.it("parses SS3 arrows", fn () {
+            InputParser p = new InputParser();
+            p.feedStr("\eOA");
+            p.feedStr("\eOB");
+            p.feedStr("\eOC");
+            p.feedStr("\eOD");
+            test.assertEqual(KeyKind.Up, nextKind(p));
+            test.assertEqual(KeyKind.Down, nextKind(p));
+            test.assertEqual(KeyKind.Right, nextKind(p));
+            test.assertEqual(KeyKind.Left, nextKind(p));
         });
 
-        test.afterEach(fn () {
-            HookState state = test.getFixture("hookState");
-            state.afterEachCount = state.afterEachCount + 1;
+        test.it("parses a sequence split across feeds", fn () {
+            InputParser p = new InputParser();
+            p.feed(27);
+            test.assertEqual(KeyKind.None, nextKind(p));
+            p.feed(91);
+            test.assertEqual(KeyKind.None, nextKind(p));
+            p.feed(65);
+            test.assertEqual(KeyKind.Up, nextKind(p));
         });
 
-        test.afterAll(fn () {
-            HookState state = test.getFixture("hookState");
-            state.afterAllRan = true;
+        test.it("parses Delete, Home, End, PageUp, PageDown", fn () {
+            InputParser p = new InputParser();
+            p.feedStr("\e[3~");
+            p.feedStr("\e[H");
+            p.feedStr("\e[F");
+            p.feedStr("\e[5~");
+            p.feedStr("\e[6~");
+            p.feedStr("\e[1~");
+            p.feedStr("\e[4~");
+            test.assertEqual(KeyKind.Delete, nextKind(p));
+            test.assertEqual(KeyKind.Home, nextKind(p));
+            test.assertEqual(KeyKind.End, nextKind(p));
+            test.assertEqual(KeyKind.PageUp, nextKind(p));
+            test.assertEqual(KeyKind.PageDown, nextKind(p));
+            test.assertEqual(KeyKind.Home, nextKind(p));
+            test.assertEqual(KeyKind.End, nextKind(p));
         });
 
-        test.it("tracks hook counts", fn () {
-            HookState state = test.getFixture("hookState");
-            test.assertTrue(state.beforeAllRan);
-            test.assertEqual(state.beforeEachCount, 1);
-            test.assertEqual(state.afterEachCount, 0);
+        test.it("resolves a lone Esc on flushPending", fn () {
+            InputParser p = new InputParser();
+            p.feed(27);
+            test.assertEqual(KeyKind.None, nextKind(p));
+            p.flushPending();
+            test.assertEqual(KeyKind.Escape, nextKind(p));
         });
 
-        test.it("accumulates across tests", fn () {
-            HookState state = test.getFixture("hookState");
-            test.assertEqual(state.beforeEachCount, 2);
-            test.assertEqual(state.afterEachCount, 1);
+        test.it("treats Esc followed by a plain byte as Esc plus that byte", fn () {
+            InputParser p = new InputParser();
+            p.feed(27);
+            p.feed(120); // 'x'
+            test.assertEqual(KeyKind.Escape, nextKind(p));
+            KeyEvent x = p.nextEvent();
+            test.assertEqual(KeyKind.Char, x.kind);
+            test.assertEqual(120, x.code);
         });
 
-        test.itSkip("unimplemented behavior", "demonstration");
+        test.it("reports unrecognized and truncated sequences as Unknown", fn () {
+            InputParser p = new InputParser();
+            p.feedStr("\e[9~");
+            test.assertEqual(KeyKind.Unknown, nextKind(p));
+            InputParser q = new InputParser();
+            q.feedStr("\e[3");
+            q.flushPending();
+            test.assertEqual(KeyKind.Unknown, nextKind(q));
+        });
     });
-    test.describe("Library function", fn () {
-        test.it("adds numbers", fn () {
-            test.assertEqual(af_tui(1, 2), 3);
+
+    test.describe("termiosMakeRaw", fn () {
+        test.it("clears the raw-mode flag bits and keeps the rest", fn () {
+            Termios t = new Termios();
+            for mutable i32 i = 0; i < 60; i = i + 1 { t.setByte(i, 0xFF); };
+            t.makeRaw();
+            // iflag: BRKINT|INPCK|ISTRIP (byte 0) and ICRNL|IXON (byte 1) cleared
+            test.assertEqual(0xCD, t.getByte(0));
+            test.assertEqual(0xFA, t.getByte(1));
+            test.assertEqual(0xFF, t.getByte(2));
+            // oflag: OPOST (byte 4 bit 0) cleared
+            test.assertEqual(0xFE, t.getByte(4));
+            // lflag: ISIG|ICANON|ECHO (byte 12) and IEXTEN (byte 13 bit 7) cleared
+            test.assertEqual(0xF4, t.getByte(12));
+            test.assertEqual(0x7F, t.getByte(13));
+            test.assertEqual(0xFF, t.getByte(14));
+            // VMIN = 1, VTIME = 0; neighbouring c_cc bytes untouched
+            test.assertEqual(1, t.getByte(23));
+            test.assertEqual(0, t.getByte(22));
+            test.assertEqual(0xFF, t.getByte(17));
+        });
+
+        test.it("sets CS8 and VMIN on a zeroed termios", fn () {
+            Termios t = new Termios();
+            t.makeRaw();
+            test.assertEqual(0x30, t.getByte(8));
+            test.assertEqual(0, t.getByte(0));
+            test.assertEqual(1, t.getByte(23));
+            test.assertEqual(0, t.getByte(22));
+        });
+    });
+
+    test.describe("Screen grid", fn () {
+        test.it("draws text and clips at the right and left edges", fn () {
+            Screen s = new Screen(5, 2);
+            s.drawText(0, 0, "hi", NULL);
+            test.assertEqual(104, s.charAt(0, 0));
+            test.assertEqual(105, s.charAt(1, 0));
+            s.drawText(3, 0, "abcd", NULL);
+            test.assertEqual(97, s.charAt(3, 0));
+            test.assertEqual(98, s.charAt(4, 0));
+            s.drawText(-2, 1, "abcd", NULL);
+            test.assertEqual(99, s.charAt(0, 1));
+            test.assertEqual(100, s.charAt(1, 1));
+            s.drawText(0, 7, "nope", NULL);
+            test.assertEqual(-1, s.charAt(9, 9));
+        });
+
+        test.it("first render paints everything, second render is empty", fn () {
+            Screen s = new Screen(4, 1);
+            s.drawText(0, 0, "ab", NULL);
+            const uni_string first = s.render();
+            test.assertTrue(first.contains(new uni_string("\e[2J")));
+            test.assertTrue(first.contains(new uni_string("ab")));
+            const uni_string second = s.render();
+            test.assertEqual(0, second.len());
+        });
+
+        test.it("diff emits only the changed cell", fn () {
+            Screen s = new Screen(4, 1);
+            s.drawText(0, 0, "ab", NULL);
+            s.render();
+            s.setCell(1, 0, 122, NULL); // 'z' over 'b'
+            const uni_string frame = s.render();
+            test.assertTrue(frame.contains(new uni_string("z")));
+            test.assertEqual(false, frame.contains(new uni_string("a")));
+        });
+
+        test.it("a style-only change counts as a change and emits SGR", fn () {
+            Screen s = new Screen(2, 1);
+            s.drawText(0, 0, "a", NULL);
+            s.render();
+            Style red = new Style(1, -1, false, false);
+            s.setCell(0, 0, 97, red);
+            const uni_string frame = s.render();
+            test.assertTrue(frame.contains(new uni_string("31")));
+            test.assertTrue(frame.contains(new uni_string("a")));
+        });
+
+        test.it("resize reallocates and clears, same-size resize keeps cells", fn () {
+            Screen s = new Screen(4, 2);
+            s.drawText(0, 0, "ab", NULL);
+            s.resize(4, 2);
+            test.assertEqual(97, s.charAt(0, 0));
+            s.resize(3, 1);
+            test.assertEqual(3, s.width());
+            test.assertEqual(1, s.height());
+            test.assertEqual(32, s.charAt(0, 0));
+            const uni_string frame = s.render();
+            test.assertTrue(frame.contains(new uni_string("\e[2J")));
+        });
+    });
+
+    test.describe("Terminal without a tty", fn () {
+        test.it("start fails cleanly and restore is a safe no-op", fn () {
+            Terminal term = new Terminal();
+            test.assertEqual(false, term.start());
+            test.assertEqual(false, term.isActive());
+            term.restore();
+            term.restore();
+            test.assertEqual(false, term.isActive());
         });
     });
 
