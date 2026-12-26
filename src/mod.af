@@ -1,4 +1,869 @@
 .needs <std>
-export int af_tui(int a, int b){
-	return a + b;
+.needs <asm>
+
+import {len, str_at, ascii} from "strings" under strings;
+import uni_string from "uni_string";
+import vector from "Collections/Vector";
+import option from "Utils/option";
+
+// ---------------------------------------------------------------------------
+// af_tui — a small synchronous terminal UI library for AFlat.
+//
+// Pieces:
+//   * termios raw mode by hand (ioctl-by-declaration, no C shim): the
+//     TCGETS/TCSETS ioctls operate on a 60-byte buffer laid out like the
+//     glibc struct termios (4 x u32 flags, c_line, c_cc[32], 2 x u32 speeds).
+//   * Terminal: a guard class. start() saves the old termios, enters raw
+//     mode + the alternate screen and hides the cursor; restore()/del put
+//     everything back. restore() is idempotent, and start() fails cleanly
+//     (returns false) when stdin is not a tty.
+//   * Screen: a cell grid with a front/back buffer pair. flush() diffs the
+//     two, emits only changed cells (cursor moves + SGR), and writes the
+//     whole frame to fd 1 in ONE write. render() returns that same frame
+//     as a uni_string so the diff is testable without a tty.
+//   * InputParser: a stateful byte-stream parser. Escape sequences may be
+//     split across reads; feed() bytes in, pull events out with
+//     nextEvent(). flushPending() resolves a dangling ESC (Esc alone) or
+//     a truncated sequence (Unknown) — Terminal calls it when a blocking
+//     poll times out.
+//   * Resize is polled (TIOCGWINSZ), never SIGWINCH: call
+//     Terminal.checkResize(screen) once per loop iteration.
+//
+// Synchronous on purpose: this is terminal plumbing, there is nothing
+// awaitable here worth a task frame.
+// ---------------------------------------------------------------------------
+
+// ioctl, declared in-source (the stdlib files.af `strerror` precedent).
+// The canonical head file lives at src/head/term.gs, but a package cannot
+// .needs its own head file with the 0.11.7 compiler: PreProcessor::Include
+// prepends "/" to a quoted .needs path before joining it onto the source
+// root, and std::filesystem::path::operator/ discards the root when the
+// right-hand side is absolute — so `.needs "head/term"` resolves to
+// "/head/term.gs" no matter where the package lives. The inline
+// declaration is the same declaration trick and works for consumers with
+// zero setup. (sys_read/sys_write/sys_poll come from <std>'s asm.gs.)
+fn ioctl(const i32 fd, const i64 request, immutable adr arg) -> i32;
+
+// ioctl request numbers (Linux x86-64).
+const i64 TCGETS = 0x5401;
+const i64 TCSETS = 0x5402;
+const i64 TIOCGWINSZ = 0x5413;
+
+// termios byte offsets inside the 60-byte buffer.
+const i32 TIO_IFLAG = 0;
+const i32 TIO_OFLAG = 4;
+const i32 TIO_CFLAG = 8;
+const i32 TIO_LFLAG = 12;
+const i32 TIO_CC_BASE = 17;
+const i32 TIO_VTIME = 5;
+const i32 TIO_VMIN = 6;
+export const i32 TERMIOS_SIZE = 60;
+
+// c_cc / flag bits used by the raw-mode transform.
+const u32 IXON = 0x400 as u32;
+const u32 ICRNL = 0x100 as u32;
+const u32 BRKINT = 0x2 as u32;
+const u32 INPCK = 0x10 as u32;
+const u32 ISTRIP = 0x20 as u32;
+const u32 OPOST = 0x1 as u32;
+const u32 CS8 = 0x30 as u32;
+const u32 ECHO = 0x8 as u32;
+const u32 ICANON = 0x2 as u32;
+const u32 IEXTEN = 0x8000 as u32;
+const u32 ISIG = 0x1 as u32;
+
+// Key event kinds. KeyEvent.kind is one of these; KeyEvent.code carries
+// the byte for Char, the letter for Ctrl, and the final byte for Unknown.
+export enum KeyKind {
+    None,
+    Char,
+    Enter,
+    Tab,
+    Backspace,
+    Escape,
+    Ctrl,
+    Up,
+    Down,
+    Right,
+    Left,
+    Home,
+    End,
+    Delete,
+    PageUp,
+    PageDown,
+    Unknown,
+    Eof
+};
+
+// The parser queues events packed into i32s, so kinds cross the queue as
+// small integer codes (declaration order above, starting at 0).
+fn kindCode(const KeyKind kind) -> i32 {
+    if kind == KeyKind.Char return 1;
+    if kind == KeyKind.Enter return 2;
+    if kind == KeyKind.Tab return 3;
+    if kind == KeyKind.Backspace return 4;
+    if kind == KeyKind.Escape return 5;
+    if kind == KeyKind.Ctrl return 6;
+    if kind == KeyKind.Up return 7;
+    if kind == KeyKind.Down return 8;
+    if kind == KeyKind.Right return 9;
+    if kind == KeyKind.Left return 10;
+    if kind == KeyKind.Home return 11;
+    if kind == KeyKind.End return 12;
+    if kind == KeyKind.Delete return 13;
+    if kind == KeyKind.PageUp return 14;
+    if kind == KeyKind.PageDown return 15;
+    if kind == KeyKind.Unknown return 16;
+    if kind == KeyKind.Eof return 17;
+    return 0;
+};
+
+fn kindFromCode(const i32 code) -> KeyKind {
+    if code == 1 return KeyKind.Char;
+    if code == 2 return KeyKind.Enter;
+    if code == 3 return KeyKind.Tab;
+    if code == 4 return KeyKind.Backspace;
+    if code == 5 return KeyKind.Escape;
+    if code == 6 return KeyKind.Ctrl;
+    if code == 7 return KeyKind.Up;
+    if code == 8 return KeyKind.Down;
+    if code == 9 return KeyKind.Right;
+    if code == 10 return KeyKind.Left;
+    if code == 11 return KeyKind.Home;
+    if code == 12 return KeyKind.End;
+    if code == 13 return KeyKind.Delete;
+    if code == 14 return KeyKind.PageUp;
+    if code == 15 return KeyKind.PageDown;
+    if code == 16 return KeyKind.Unknown;
+    if code == 17 return KeyKind.Eof;
+    return KeyKind.None;
+};
+
+// -- raw byte-buffer helpers -------------------------------------------------
+
+fn getU32(immutable adr buf, const i32 off) -> u32 {
+    adr p = buf + off;
+    return p as u32;
+};
+
+fn setU32(immutable adr buf, const i32 off, const u32 v) -> void {
+    adr p = buf + off;
+    p =: v;
+};
+
+fn getI16(immutable adr buf, const i32 off) -> i16 {
+    adr p = buf + off;
+    return p as i16;
+};
+
+fn setI16(immutable adr buf, const i32 off, const i16 v) -> void {
+    adr p = buf + off;
+    p =: v;
+};
+
+fn setI32(immutable adr buf, const i32 off, const i32 v) -> void {
+    adr p = buf + off;
+    p =: v;
+};
+
+export fn copyBytes(immutable adr dst, immutable adr src, const i32 n) -> void {
+    for mutable i32 i = 0; i < n; i = i + 1 {
+        adr d = dst + i;
+        adr s = src + i;
+        const u8 b = s as u8;
+        d =: b;
+    };
+};
+
+// The raw-mode transform, pure over the termios byte buffer so it can be
+// unit-tested with no tty: clear the canonical/echo/signal machinery, stop
+// output post-processing and input translations, force 8-bit chars, and
+// make read() return one byte at a time (VMIN=1, VTIME=0).
+export fn termiosMakeRaw(immutable adr buf) -> void {
+    mutable u32 iflag = getU32(buf, TIO_IFLAG);
+    mutable u32 oflag = getU32(buf, TIO_OFLAG);
+    mutable u32 cflag = getU32(buf, TIO_CFLAG);
+    mutable u32 lflag = getU32(buf, TIO_LFLAG);
+    // Keep-masks (all-bits-minus-the-cleared-flags), written out instead
+    // of ~(...) expressions: a ~(...) in a function body silently breaks
+    // class-shell registration for the whole file when the file is
+    // imported with the 0.11.7 compiler (the classes stop being
+    // importable; the same file compiles as an entry point). Flagged in
+    // the README.
+    //   iflag clears BRKINT|ICRNL|INPCK|ISTRIP|IXON = 0x532
+    //   oflag clears OPOST = 0x1
+    //   lflag clears ECHO|ICANON|IEXTEN|ISIG = 0x800B
+    iflag = iflag & 0xFFFFFACD as u32;
+    oflag = oflag & 0xFFFFFFFE as u32;
+    cflag = cflag | CS8;
+    lflag = lflag & 0xFFFF7FF4 as u32;
+    setU32(buf, TIO_IFLAG, iflag);
+    setU32(buf, TIO_OFLAG, oflag);
+    setU32(buf, TIO_CFLAG, cflag);
+    setU32(buf, TIO_LFLAG, lflag);
+    adr vmin = buf + TIO_CC_BASE + TIO_VMIN;
+    const u8 one = 1 as u8;
+    vmin =: one;
+    adr vtime = buf + TIO_CC_BASE + TIO_VTIME;
+    const u8 zero = 0 as u8;
+    vtime =: zero;
+};
+
+// A 60-byte termios buffer as an object. The buffer lives on the heap:
+// a fixed-array field (u8[60] saved;) makes the 0.11.7 compiler fail
+// module compilation (std::bad_alloc) whenever the file is imported,
+// though the same class compiles as an entry file — flagged in the
+// README. A local u8[60] is fine; only the field form is broken.
+// Terminal uses this for the saved/working termios; it is also the
+// unit-testable face of termiosMakeRaw.
+unique class Termios {
+    mutable adr buf;
+
+    fn init() -> Self {
+        my.buf = af_malloc(TERMIOS_SIZE as wrap usize);
+        for mutable i32 i = 0; i < TERMIOS_SIZE; i = i + 1 {
+            my.setByte(i, 0);
+        };
+        return my;
+    };
+
+    fn del() -> void {
+        if my.buf != NULL {
+            af_free(my.buf);
+            my.buf = NULL;
+        };
+    };
+
+    fn buffer() -> adr { return my.buf; };
+
+    fn setByte(const i32 i, const i32 v) -> void {
+        adr p = my.buf + i;
+        const char b = strings.ascii(v);
+        p =: b;
+    };
+
+    fn getByte(const i32 i) -> i32 {
+        adr p = my.buf + i;
+        const u8 b = p as u8;
+        return b as wrap i32;
+    };
+
+    fn copyFrom(immutable adr src) -> void {
+        copyBytes(my.buf, src, TERMIOS_SIZE);
+    };
+
+    fn makeRaw() -> void {
+        termiosMakeRaw(my.buf);
+    };
+};
+
+// The result of a window-size query. (A value class, not out-params:
+// AFlat parameters are passed by value, so a callee cannot write back
+// through a mutable i32 parameter — the compiler's "mutable but never
+// assigned" warning on the first cut of this API was pointing at
+// exactly that.)
+unique class WinSize {
+    mutable i32 rows;
+    mutable i32 cols;
+    mutable bool ok;
+
+    fn init(const i32 rows_, const i32 cols_, const bool ok_) -> Self {
+        my.rows = rows_;
+        my.cols = cols_;
+        my.ok = ok_;
+        return my;
+    };
+};
+
+// Query the window size through TIOCGWINSZ. ok is false (and rows/cols
+// are zero) when the ioctl fails, e.g. fd is not a tty.
+export fn queryWinSize(const i32 fd) -> WinSize {
+    mutable u16[4] ws;
+    ws[0] = 0 as u16;
+    ws[1] = 0 as u16;
+    const i32 rc = ioctl(fd, TIOCGWINSZ, ws);
+    if rc != 0 {
+        return new WinSize(0, 0, false);
+    };
+    mutable i32 rows = 0;
+    mutable i32 cols = 0;
+    rows = ws[0];
+    cols = ws[1];
+    return new WinSize(rows, cols, true);
+};
+
+// -- Style -------------------------------------------------------------------
+
+// A lean cell style. fg/bg are ANSI palette indices 0-15, or -1 for the
+// terminal default. Screen packs a Style into one i32 for storage/diffing.
+unique class Style {
+    mutable i32 fg;
+    mutable i32 bg;
+    mutable bool bold;
+    mutable bool underline;
+
+    fn init() -> Self {
+        my.fg = -1;
+        my.bg = -1;
+        my.bold = false;
+        my.underline = false;
+        return my;
+    };
+
+    fn init(const i32 fg_, const i32 bg_, const bool bold_, const bool underline_) -> Self {
+        my.fg = fg_;
+        my.bg = bg_;
+        my.bold = bold_;
+        my.underline = underline_;
+        return my;
+    };
+};
+
+export fn packStyle(const Style style) -> i32 {
+    if style == NULL return 0;
+    mutable i32 word = (style.fg + 2) | ((style.bg + 2) << 8);
+    if style.bold word = word | (1 << 16);
+    if style.underline word = word | (1 << 17);
+    return word;
+};
+
+fn styleFg(const i32 word) -> i32 { return (word & 0xFF) - 2; };
+fn styleBg(const i32 word) -> i32 { return ((word >> 8) & 0xFF) - 2; };
+fn styleBold(const i32 word) -> bool { return (word & (1 << 16)) != 0; };
+fn styleUnderline(const i32 word) -> bool { return (word & (1 << 17)) != 0; };
+
+// Append a non-negative integer as decimal digits.
+fn appendInt(immutable uni_string out, const i32 v) -> void {
+    if v == 0 {
+        out.push_in_place('0');
+        return;
+    };
+    mutable char[12] digits;
+    mutable i32 n = 0;
+    mutable i32 x = v;
+    while x > 0 {
+        const i32 d = x - (x / 10) * 10;
+        digits[n] = strings.ascii(48 + d);
+        n = n + 1;
+        x = x / 10;
+    };
+    for mutable i32 i = n - 1; i >= 0; i = i - 1 {
+        out.push_in_place(digits[i]);
+    };
+};
+
+// Emit the SGR sequence that selects `word` from a reset state.
+fn appendSgr(immutable uni_string out, const i32 word) -> void {
+    out.append_raw("\e[0");
+    if styleBold(word) out.append_raw(";1");
+    if styleUnderline(word) out.append_raw(";4");
+    const i32 fg = styleFg(word);
+    if fg >= 0 {
+        out.push_in_place(';');
+        if fg < 8 appendInt(out, 30 + fg) else appendInt(out, 90 + fg - 8);
+    };
+    const i32 bg = styleBg(word);
+    if bg >= 0 {
+        out.push_in_place(';');
+        if bg < 8 appendInt(out, 40 + bg) else appendInt(out, 100 + bg - 8);
+    };
+    out.push_in_place('m');
+};
+
+// -- Screen ------------------------------------------------------------------
+
+unique class Screen {
+    mutable i32 cols;
+    mutable i32 rows;
+    local mutable vector::<i32> backChars = vector::<i32>();
+    local mutable vector::<i32> backStyles = vector::<i32>();
+    local mutable vector::<i32> frontChars = vector::<i32>();
+    local mutable vector::<i32> frontStyles = vector::<i32>();
+    mutable bool frontValid;
+
+    fn init(const i32 cols_, const i32 rows_) -> Self {
+        my.cols = cols_;
+        my.rows = rows_;
+        my.frontValid = false;
+        my.allocate();
+        return my;
+    };
+
+    private fn allocate() -> void {
+        // Rebuild all four buffers: back cleared to blanks, front filled
+        // with the -1 sentinel so the next render repaints every cell.
+        my.backChars = vector::<i32>();
+        my.backStyles = vector::<i32>();
+        my.frontChars = vector::<i32>();
+        my.frontStyles = vector::<i32>();
+        const i32 total = my.cols * my.rows;
+        for mutable i32 i = 0; i < total; i = i + 1 {
+            my.backChars.push_back(32);
+            my.backStyles.push_back(0);
+            my.frontChars.push_back(-1);
+            my.frontStyles.push_back(0);
+        };
+        my.frontValid = false;
+    };
+
+    fn width() -> i32 { return my.cols; };
+    fn height() -> i32 { return my.rows; };
+
+    // Resize reallocates and clears both buffers (the next render is a
+    // full repaint). Same-size resize is a no-op.
+    fn resize(const i32 cols_, const i32 rows_) -> void {
+        if cols_ == my.cols {
+            if rows_ == my.rows return;
+        };
+        my.cols = cols_;
+        my.rows = rows_;
+        my.allocate();
+    };
+
+    fn clear() -> void {
+        const i32 total = my.cols * my.rows;
+        for mutable i32 i = 0; i < total; i = i + 1 {
+            my.backChars.set(i as wrap usize, 32);
+            my.backStyles.set(i as wrap usize, 0);
+        };
+    };
+
+    private fn index(const i32 x, const i32 y) -> i32 {
+        return y * my.cols + x;
+    };
+
+    private fn inBounds(const i32 x, const i32 y) -> bool {
+        if x < 0 return false;
+        if y < 0 return false;
+        if x >= my.cols return false;
+        if y >= my.rows return false;
+        return true;
+    };
+
+    fn setCell(const i32 x, const i32 y, const i32 ch, const Style style) -> void {
+        if !my.inBounds(x, y) return;
+        mutable i32 code = ch;
+        if code < 32 code = 32;
+        const i32 idx = my.index(x, y);
+        my.backChars.set(idx as wrap usize, code);
+        my.backStyles.set(idx as wrap usize, packStyle(style));
+    };
+
+    // Draw a NUL-terminated string starting at (x, y), clipped at the
+    // grid edges. A negative x clips the leading characters.
+    fn drawText(const i32 x, const i32 y, immutable adr text, const Style style) -> void {
+        if y < 0 return;
+        if y >= my.rows return;
+        const i32 n = strings.len(text);
+        for mutable i32 i = 0; i < n; i = i + 1 {
+            const char c = strings.str_at(text, i);
+            my.setCell(x + i, y, c as i32, style);
+        };
+    };
+
+    fn charAt(const i32 x, const i32 y) -> i32 {
+        if !my.inBounds(x, y) return -1;
+        const i32 idx = my.index(x, y);
+        return my.backChars.get(idx as wrap usize).expect("screen index");
+    };
+
+    fn styleAt(const i32 x, const i32 y) -> i32 {
+        if !my.inBounds(x, y) return -1;
+        const i32 idx = my.index(x, y);
+        return my.backStyles.get(idx as wrap usize).expect("screen index");
+    };
+
+    // Build the frame that brings the terminal from the front buffer to
+    // the back buffer, and adopt the back buffer as the new front. Only
+    // changed cells are emitted, with a cursor move whenever the next
+    // changed cell is not where the cursor already sits.
+    fn render() -> uni_string {
+        const let out = new uni_string("");
+        if !my.frontValid {
+            out.append_raw("\e[2J");
+        };
+        mutable i32 curX = -1;
+        mutable i32 curY = -1;
+        mutable i32 curStyle = 0;
+        mutable bool styleKnown = false;
+        for mutable i32 y = 0; y < my.rows; y = y + 1 {
+            for mutable i32 x = 0; x < my.cols; x = x + 1 {
+                const i32 idx = my.index(x, y);
+                const i32 ch = my.backChars.get(idx as wrap usize).expect("screen index");
+                const i32 st = my.backStyles.get(idx as wrap usize).expect("screen index");
+                const i32 fch = my.frontChars.get(idx as wrap usize).expect("screen index");
+                const i32 fst = my.frontStyles.get(idx as wrap usize).expect("screen index");
+                if ch == fch {
+                    if st == fst continue;
+                };
+                if curX != x {
+                    out.append_raw("\e[");
+                    appendInt(out, y + 1);
+                    out.push_in_place(';');
+                    appendInt(out, x + 1);
+                    out.push_in_place('H');
+                } else if curY != y {
+                    out.append_raw("\e[");
+                    appendInt(out, y + 1);
+                    out.push_in_place(';');
+                    appendInt(out, x + 1);
+                    out.push_in_place('H');
+                };
+                if !styleKnown {
+                    appendSgr(out, st);
+                    curStyle = st;
+                    styleKnown = true;
+                } else if st != curStyle {
+                    appendSgr(out, st);
+                    curStyle = st;
+                };
+                out.push_in_place(strings.ascii(ch));
+                curX = x + 1;
+                curY = y;
+            };
+        };
+        if styleKnown {
+            if curStyle != 0 out.append_raw("\e[0m");
+        };
+        // Adopt back as front.
+        const i32 total = my.cols * my.rows;
+        for mutable i32 i = 0; i < total; i = i + 1 {
+            const i32 ch = my.backChars.get(i as wrap usize).expect("screen index");
+            const i32 st = my.backStyles.get(i as wrap usize).expect("screen index");
+            my.frontChars.set(i as wrap usize, ch);
+            my.frontStyles.set(i as wrap usize, st);
+        };
+        my.frontValid = true;
+        return out;
+    };
+
+    // Render and write the frame to fd in a single write.
+    fn flush(const i32 fd) -> void {
+        const uni_string frame = my.render();
+        if frame.len() == 0 return;
+        sys_write(fd, frame.cstr(), frame.len());
+    };
+};
+
+// -- Input events --------------------------------------------------------------
+
+unique class KeyEvent {
+    mutable KeyKind kind;
+    mutable i32 code;
+
+    fn init(const KeyKind kind_, const i32 code_) -> Self {
+        my.kind = kind_;
+        my.code = code_;
+        return my;
+    };
+};
+
+// Stateful byte-stream parser. feed() one byte (or a whole string with
+// feedStr), then drain with nextEvent() until it returns KeyKind.None.
+unique class InputParser {
+    mutable i32 state; // 0 ground, 1 saw ESC, 2 in CSI, 3 in SS3
+    local mutable vector::<i32> params = vector::<i32>();
+    local mutable vector::<i32> queue = vector::<i32>();
+
+    fn init() -> Self {
+        my.state = 0;
+        return my;
+    };
+
+    private fn pushEvent(const KeyKind kind, const i32 code) -> void {
+        my.queue.push_back(kindCode(kind) * 256 + code);
+    };
+
+    fn hasEvent() -> bool {
+        return my.queue.count() > 0 as wrap usize;
+    };
+
+    fn nextEvent() -> KeyEvent {
+        if my.queue.count() == 0 as wrap usize {
+            return new KeyEvent(KeyKind.None, 0);
+        };
+        const i32 packed = my.queue.pop_front().expect("parser queue");
+        return new KeyEvent(kindFromCode(packed / 256), packed - (packed / 256) * 256);
+    };
+
+    // Resolve a dangling partial sequence: a lone ESC is the Escape key,
+    // a truncated CSI/SS3 is Unknown.
+    fn flushPending() -> void {
+        if my.state == 1 my.pushEvent(KeyKind.Escape, 0);
+        if my.state == 2 my.pushEvent(KeyKind.Unknown, 0);
+        if my.state == 3 my.pushEvent(KeyKind.Unknown, 0);
+        my.state = 0;
+        my.params = vector::<i32>();
+    };
+
+    fn feedStr(immutable adr text) -> void {
+        const i32 n = strings.len(text);
+        for mutable i32 i = 0; i < n; i = i + 1 {
+            const char c = strings.str_at(text, i);
+            my.feed(c as i32);
+        };
+    };
+
+    fn feed(const i32 b) -> void {
+        if my.state == 1 {
+            my.feedEscaped(b);
+            return;
+        };
+        if my.state == 2 {
+            my.feedCsi(b);
+            return;
+        };
+        if my.state == 3 {
+            my.feedSs3(b);
+            return;
+        };
+        my.feedGround(b);
+    };
+
+    private fn feedGround(const i32 b) -> void {
+        if b == 27 {
+            my.state = 1;
+            return;
+        };
+        if b == 13 {
+            my.pushEvent(KeyKind.Enter, b);
+            return;
+        };
+        if b == 10 {
+            my.pushEvent(KeyKind.Enter, b);
+            return;
+        };
+        if b == 9 {
+            my.pushEvent(KeyKind.Tab, b);
+            return;
+        };
+        if b == 127 {
+            my.pushEvent(KeyKind.Backspace, b);
+            return;
+        };
+        if b == 8 {
+            my.pushEvent(KeyKind.Backspace, b);
+            return;
+        };
+        if b < 32 {
+            // Ctrl+letter arrives as 1..26; report the letter it means.
+            mutable i32 code = b;
+            if b >= 1 {
+                if b <= 26 code = b + 96;
+            };
+            my.pushEvent(KeyKind.Ctrl, code);
+            return;
+        };
+        my.pushEvent(KeyKind.Char, b);
+    };
+
+    private fn feedEscaped(const i32 b) -> void {
+        if b == 91 { // '['
+            my.state = 2;
+            my.params = vector::<i32>();
+            return;
+        };
+        if b == 79 { // 'O'
+            my.state = 3;
+            return;
+        };
+        if b == 27 {
+            // ESC ESC ...: the first ESC was the Escape key, stay pending.
+            my.pushEvent(KeyKind.Escape, 0);
+            return;
+        };
+        // Not a sequence at all: the ESC stands alone, and this byte is
+        // an ordinary ground-state byte in its own right.
+        my.pushEvent(KeyKind.Escape, 0);
+        my.state = 0;
+        my.feedGround(b);
+    };
+
+    private fn feedSs3(const i32 b) -> void {
+        my.state = 0;
+        if b == 65 { my.pushEvent(KeyKind.Up, 0); return; };
+        if b == 66 { my.pushEvent(KeyKind.Down, 0); return; };
+        if b == 67 { my.pushEvent(KeyKind.Right, 0); return; };
+        if b == 68 { my.pushEvent(KeyKind.Left, 0); return; };
+        if b == 72 { my.pushEvent(KeyKind.Home, 0); return; };
+        if b == 70 { my.pushEvent(KeyKind.End, 0); return; };
+        my.pushEvent(KeyKind.Unknown, b);
+    };
+
+    private fn feedCsi(const i32 b) -> void {
+        if b >= 64 {
+            if b <= 126 {
+                my.finishCsi(b);
+                return;
+            };
+        };
+        // Parameter/intermediate byte: accumulate (bounded).
+        if my.params.count() < 24 as wrap usize {
+            my.params.push_back(b);
+        };
+    };
+
+    // The leading number of a CSI parameter run ("3~" -> 3, "1;5H" -> 1),
+    // or -1 when the run does not start with a digit.
+    private fn paramNumber() -> i32 {
+        if my.params.count() == 0 as wrap usize return -1;
+        mutable i32 num = 0;
+        mutable bool seen = false;
+        for mutable usize i = 0; i < my.params.count(); i = i + 1 {
+            const i32 d = my.params.get(i).expect("csi params");
+            if d < 48 return my.valueOr(num, seen);
+            if d > 57 return my.valueOr(num, seen);
+            num = num * 10 + (d - 48);
+            seen = true;
+        };
+        return my.valueOr(num, seen);
+    };
+
+    private fn valueOr(const i32 num, const bool seen) -> i32 {
+        if seen return num;
+        return -1;
+    };
+
+    private fn finishCsi(const i32 final) -> void {
+        const i32 num = my.paramNumber();
+        const bool noParams = my.params.count() == 0 as wrap usize;
+        my.state = 0;
+        my.params = vector::<i32>();
+        if noParams {
+            if final == 65 { my.pushEvent(KeyKind.Up, 0); return; };
+            if final == 66 { my.pushEvent(KeyKind.Down, 0); return; };
+            if final == 67 { my.pushEvent(KeyKind.Right, 0); return; };
+            if final == 68 { my.pushEvent(KeyKind.Left, 0); return; };
+            if final == 72 { my.pushEvent(KeyKind.Home, 0); return; };
+            if final == 70 { my.pushEvent(KeyKind.End, 0); return; };
+            my.pushEvent(KeyKind.Unknown, final);
+            return;
+        };
+        if final == 126 { // '~'
+            if num == 1 { my.pushEvent(KeyKind.Home, 0); return; };
+            if num == 7 { my.pushEvent(KeyKind.Home, 0); return; };
+            if num == 4 { my.pushEvent(KeyKind.End, 0); return; };
+            if num == 8 { my.pushEvent(KeyKind.End, 0); return; };
+            if num == 3 { my.pushEvent(KeyKind.Delete, 0); return; };
+            if num == 5 { my.pushEvent(KeyKind.PageUp, 0); return; };
+            if num == 6 { my.pushEvent(KeyKind.PageDown, 0); return; };
+            my.pushEvent(KeyKind.Unknown, final);
+            return;
+        };
+        // Modified arrows / Home / End (e.g. ESC[1;5A): the final byte
+        // still names the key.
+        if final == 65 { my.pushEvent(KeyKind.Up, 0); return; };
+        if final == 66 { my.pushEvent(KeyKind.Down, 0); return; };
+        if final == 67 { my.pushEvent(KeyKind.Right, 0); return; };
+        if final == 68 { my.pushEvent(KeyKind.Left, 0); return; };
+        if final == 72 { my.pushEvent(KeyKind.Home, 0); return; };
+        if final == 70 { my.pushEvent(KeyKind.End, 0); return; };
+        my.pushEvent(KeyKind.Unknown, final);
+    };
+};
+
+// -- Terminal ------------------------------------------------------------------
+
+unique class Terminal {
+    mutable i32 inFd;
+    mutable i32 outFd;
+    mutable bool active;
+    local mutable Termios saved = Termios();
+    local mutable InputParser parser = InputParser();
+
+    fn init() -> Self {
+        my.inFd = 0;
+        my.outFd = 1;
+        my.active = false;
+        return my;
+    };
+
+    fn isActive() -> bool { return my.active; };
+
+    // Enter raw mode + alternate screen + hidden cursor. Returns false
+    // (and changes nothing) when stdin is not a tty.
+    fn start() -> bool {
+        if my.active return true;
+        const i32 rc = ioctl(my.inFd, TCGETS, my.saved.buffer());
+        if rc != 0 return false;
+        Termios work = new Termios();
+        work.copyFrom(my.saved.buffer());
+        work.makeRaw();
+        const i32 src = ioctl(my.inFd, TCSETS, work.buffer());
+        if src != 0 return false;
+        my.active = true;
+        const adr enter = "\e[?1049h\e[?25l";
+        sys_write(my.outFd, enter, strings.len(enter));
+        return true;
+    };
+
+    // Restore the saved termios, show the cursor, leave the alternate
+    // screen. Safe to call any number of times.
+    fn restore() -> void {
+        if !my.active return;
+        my.active = false;
+        const adr leave = "\e[?25h\e[?1049l";
+        sys_write(my.outFd, leave, strings.len(leave));
+        ioctl(my.inFd, TCSETS, my.saved.buffer());
+    };
+
+    fn del() -> void {
+        my.restore();
+    };
+
+    fn size() -> WinSize {
+        return queryWinSize(my.inFd);
+    };
+
+    // Poll the window size; if it no longer matches the screen, resize
+    // the screen (which clears it and forces a full repaint) and return
+    // true.
+    fn checkResize(immutable Screen screen) -> bool {
+        const WinSize ws = my.size();
+        if !ws.ok return false;
+        if ws.cols == screen.width() {
+            if ws.rows == screen.height() return false;
+        };
+        if ws.cols <= 0 return false;
+        if ws.rows <= 0 return false;
+        screen.resize(ws.cols, ws.rows);
+        return true;
+    };
+
+    // Return the next input event, waiting up to timeoutMs for bytes
+    // (-1 waits forever). A timeout with a dangling ESC pending resolves
+    // it as the Escape key. Returns KeyKind.None when nothing arrived.
+    fn pollEvent(const i32 timeoutMs) -> KeyEvent {
+        if my.parser.hasEvent() return my.parser.nextEvent();
+        u8[8] pfd;
+        setI32(pfd, 0, my.inFd);
+        setI16(pfd, 4, 1 as i16); // POLLIN
+        setI16(pfd, 6, 0 as i16);
+        const i32 rc = sys_poll(pfd, 1, timeoutMs);
+        if rc <= 0 {
+            if timeoutMs != 0 my.parser.flushPending();
+            return my.parser.nextEvent();
+        };
+        u8[64] buf;
+        const i32 n = sys_read(my.inFd, buf, 64);
+        if n == 0 return new KeyEvent(KeyKind.Eof, 0);
+        if n < 0 return new KeyEvent(KeyKind.None, 0);
+        for mutable i32 i = 0; i < n; i = i + 1 {
+            // Read through an adr cursor: `buf[i] as i32` converts the
+            // dereference address, not the byte, on this compiler.
+            adr p = buf + i;
+            const u8 b = p as u8;
+            my.parser.feed(b as wrap i32);
+        };
+        return my.parser.nextEvent();
+    };
+
+    // Block until a complete event is available.
+    fn readEvent() -> KeyEvent {
+        mutable KeyEvent ev = my.pollEvent(-1);
+        while ev.kind == KeyKind.None {
+            ev = my.pollEvent(-1);
+        };
+        return ev;
+    };
 };

@@ -1,5 +1,117 @@
 # af_tui
 
+A small synchronous terminal UI library for AFlat — the TUI layer for
+the lowandslow.sh store, but usable by any AFlat program that talks to
+a terminal. No C shim, no libncurses: raw mode is done by hand with an
+ioctl-by-declaration against glibc, and rendering is a cell-grid diff
+that writes one buffer per frame.
+
+## What's in it
+
+- **Termios / raw mode** — a 60-byte termios buffer (glibc layout:
+  4×u32 flags, `c_line`, `c_cc[32]`, 2×u32 speeds) and the raw-mode
+  transform as a pure function over that buffer: clears
+  `ICANON|ECHO|ISIG|IEXTEN`, `IXON|ICRNL|BRKINT|INPCK|ISTRIP`, `OPOST`;
+  sets `CS8`; `VMIN=1`, `VTIME=0`. Ioctls: `TCGETS 0x5401`,
+  `TCSETS 0x5402`, `TIOCGWINSZ 0x5413`.
+- **`Terminal`** — the guard class. `start()` saves the termios, enters
+  raw mode + the alternate screen (`ESC[?1049h`) and hides the cursor;
+  it returns `false` and changes nothing when stdin is not a tty.
+  `restore()` (also `del`) puts everything back and is idempotent.
+  `size()` returns a `WinSize`; `checkResize(screen)` polls the size
+  and resizes the screen when it changed — resize is polled, there is
+  deliberately no SIGWINCH handling in v1. `pollEvent(ms)` /
+  `readEvent()` read stdin through the parser.
+- **`Screen`** — a cell grid (char + `Style`: fg/bg 0–15 or -1 for
+  default, bold, underline) with front/back buffers. `drawText()` /
+  `setCell()` draw into the back buffer (clipped at the edges);
+  `render()` returns the diff frame as a `uni_string` — only changed
+  cells, with cursor moves and SGR — and `flush(fd)` writes that frame
+  to the fd in a single write. Because `render()` is pure, the diff is
+  unit-testable without a tty.
+- **`InputParser`** — a stateful byte-stream parser; escape sequences
+  may split across reads. `feed(byte)` / `feedStr(text)`, then drain
+  `nextEvent()` until `KeyKind.None`. Events: `Char` (code = byte),
+  `Enter`, `Tab`, `Backspace` (0x7f and 0x08), `Escape`,
+  `Ctrl` (code = the letter), `Up/Down/Right/Left` (CSI `ESC[A`..`D`
+  and SS3 `ESC OA`..`OD`), `Home`/`End` (`ESC[H`/`[F`, `ESC[1~`/`[7~`,
+  `ESC[4~`/`[8~`), `Delete` (`ESC[3~`), `PageUp`/`PageDown`
+  (`ESC[5~`/`[6~`), `Unknown` for anything else. `flushPending()`
+  resolves a dangling ESC as `Escape` (a truncated sequence as
+  `Unknown`); `Terminal.pollEvent` calls it when a timed poll expires.
+  UTF-8 input is passed through byte-wise in v1.
+
+## Use
+
+The package is `src/mod.af`. Consumed the way `aflat install` lays a
+package down (the module under your `src/` tree):
+
+```aflat
+import Terminal from "af_tui/mod";
+import Screen from "af_tui/mod";
+import Style from "af_tui/mod";
+import KeyKind from "af_tui/mod";
+
+Terminal term = new Terminal();
+if term.start() {
+    Screen screen = new Screen(80, 24);
+    screen.drawText(0, 0, "hello", new Style(2, -1, true, false));
+    screen.flush(1);
+    // ... term.readEvent() loop; term.checkResize(screen) per pass ...
+    term.restore();
+};
+```
+
+Free functions (`termiosMakeRaw`, `queryWinSize`, `packStyle`,
+`copyBytes`) import with a namespace: `import {termiosMakeRaw} from
+"af_tui/mod" under tui;` and are called as `tui.termiosMakeRaw(...)`.
+
+## Demo and tests
+
+- Demo: `examples/menu/` — an arrow-key menu (Up/Down, Enter, q).
+  Build with `aflat build` inside that directory and run `bin/a.out`
+  in a real terminal. Its `src/af_tui/mod.af` is a symlink to the
+  library, standing in for the installed layout.
+- Tests: `aflat test` in the package root (18 ATest cases: parser,
+  termios transform, grid/diff, resize, non-tty Terminal). Also passes
+  under `MALLOC_PERTURB_=165`.
+
+## Compiler friction found while building this (0.11.7)
+
+All verified against the func-ir build of current main; the library
+works around each, but they are compiler bugs, not library design:
+
+1. **Quoted `.needs` cannot reach a package's own head file.**
+   `PreProcessor::Include` prepends `/` to a quoted path before joining
+   it onto the source root, and `path::operator/` discards the root
+   when the right side is absolute — `.needs "head/term"` resolves to
+   `/head/term.gs` regardless of where the package lives. So the ioctl
+   prototype is declared in-source (the stdlib `files.af` `strerror`
+   precedent); the canonical head file is kept at `src/head/term.gs`.
+2. **A fixed-array field breaks imported-module compilation.** A class
+   with a `u8[60]` field compiles as an entry file, but any file that
+   imports it fails module compilation with `std::bad_alloc`. Hence
+   `Termios`' heap buffer. Array *locals* are fine.
+3. **`~(...)` in a function body silently unregisters the file's
+   classes** for importers (they report "Identifier X not found to
+   import"; the file still compiles standalone). `termiosMakeRaw`
+   therefore uses written-out keep-masks instead of `~(flags)`.
+4. **`mod.af` symbol prefixes differ between entry and import
+   compiles** (the entry build derives the prefix from the object
+   file's parent directory — `.cache` — the import build from the
+   source's — `src`), so a lib named `mod.af` cannot have its free
+   functions imported by its own `aflat test` target: the link fails
+   with undefined `src.<fn>` references. Class/enum symbols agree, so
+   the tests exercise the transform through the `Termios` class; the
+   free functions themselves work fine for consumers (verified with a
+   separate consumer project).
+5. Smaller, worked around inline: `arr[i] as i32` converts the
+   dereference *address*, not the byte (read through an `adr` cursor);
+   narrowing casts like `(x) as char` produce `result<char>` (use
+   `strings.ascii`); `{...}` imports from another project file require
+   `under <ns>`; mutable out-parameters don't write back (hence the
+   `WinSize` return value).
+
 This project was generated with the AFlat toolchain. Use the commands below to build, run, test, and explore the codebase.
 
 ## Build & Run

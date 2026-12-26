@@ -1,0 +1,80 @@
+.needs <std>
+.needs <asm>
+
+import {print} from "io" under io;
+import Terminal from "./af_tui/mod";
+import Screen from "./af_tui/mod";
+import Style from "./af_tui/mod";
+import KeyEvent from "./af_tui/mod";
+import KeyKind from "./af_tui/mod";
+import WinSize from "./af_tui/mod";
+
+// A tiny menu: Up/Down (or k/j) to move, Enter to choose, q or Esc to
+// quit. Exercises Terminal (raw mode + alternate screen), Screen (the
+// diffing renderer) and the input parser together. On exit the terminal
+// is restored before the choice is printed, so the print lands in the
+// shell like a well-behaved TUI citizen.
+fn itemAt(const i32 i) -> adr {
+    if i == 0 return "Alpha";
+    if i == 1 return "Beta";
+    return "Gamma";
+};
+
+fn main() -> i32 {
+    Terminal term = new Terminal();
+    if !term.start() {
+        io.print("af_tui demo: stdin is not a tty\n");
+        return 1;
+    };
+    mutable i32 rows = 10;
+    mutable i32 cols = 40;
+    const WinSize ws = term.size();
+    if ws.ok {
+        rows = ws.rows;
+        cols = ws.cols;
+    };
+    Screen screen = new Screen(cols, rows);
+    Style title = new Style(6, -1, true, false);
+    Style picked = new Style(2, -1, true, false);
+    mutable i32 selected = 0;
+    mutable i32 chosen = -1;
+    mutable bool done = false;
+    while !done {
+        term.checkResize(screen);
+        screen.clear();
+        screen.drawText(0, 0, "af_tui menu - arrows move, Enter picks, q quits", title);
+        for mutable i32 i = 0; i < 3; i = i + 1 {
+            if i == selected {
+                screen.drawText(0, 2 + i, "> ", picked);
+                screen.drawText(2, 2 + i, itemAt(i), picked);
+            } else {
+                screen.drawText(2, 2 + i, itemAt(i), NULL);
+            };
+        };
+        screen.flush(1);
+        KeyEvent ev = term.readEvent();
+        if ev.kind == KeyKind.Up selected = selected - 1;
+        if ev.kind == KeyKind.Down selected = selected + 1;
+        if ev.kind == KeyKind.Char {
+            if ev.code == 107 selected = selected - 1; // k
+            if ev.code == 106 selected = selected + 1; // j
+            if ev.code == 113 done = true; // q
+        };
+        if ev.kind == KeyKind.Escape done = true;
+        if ev.kind == KeyKind.Eof done = true;
+        if ev.kind == KeyKind.Enter {
+            chosen = selected;
+            done = true;
+        };
+        if selected < 0 selected = 2;
+        if selected > 2 selected = 0;
+    };
+    term.restore();
+    if chosen >= 0 {
+        const adr name = itemAt(chosen);
+        io.print(`You picked: {name} end\n`);
+    } else {
+        io.print("Bye.\n");
+    };
+    return 0;
+};
