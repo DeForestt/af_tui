@@ -2,3 +2,5 @@
 /.cache/
 /examples/menu/bin/
 /examples/menu/.cache/
+/src/main.af
+/demo.cfg
