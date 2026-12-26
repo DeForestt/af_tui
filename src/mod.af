@@ -1,5 +1,6 @@
 .needs <std>
 .needs <asm>
+.needs <Async.gs>
 
 import {len, str_at, ascii} from "strings" under strings;
 import uni_string from "uni_string";
@@ -7,7 +8,7 @@ import vector from "Collections/Vector";
 import option from "Utils/option";
 
 // ---------------------------------------------------------------------------
-// af_tui — a small synchronous terminal UI library for AFlat.
+// af_tui — a small terminal UI library for AFlat.
 //
 // Pieces:
 //   * termios raw mode by hand (ioctl-by-declaration, no C shim): the
@@ -29,8 +30,13 @@ import option from "Utils/option";
 //   * Resize is polled (TIOCGWINSZ), never SIGWINCH: call
 //     Terminal.checkResize(screen) once per loop iteration.
 //
-// Synchronous on purpose: this is terminal plumbing, there is nothing
-// awaitable here worth a task frame.
+// The core is synchronous — termios, the grid, and the parser are plain
+// CPU work with nothing to await. Input waiting comes in two forms:
+// pollEvent()/readEvent() occupy the calling thread in sys_poll, and
+// their async twins pollEventAsync()/readEventAsync() suspend the
+// calling task on the runtime's async poll operation (the Socket.af
+// pattern), so an async event loop can await keys without stalling
+// every other task on the scheduler.
 // ---------------------------------------------------------------------------
 
 // ioctl, declared in-source (the stdlib files.af `strerror` precedent).
@@ -863,6 +869,54 @@ unique class Terminal {
         mutable KeyEvent ev = my.pollEvent(-1);
         while ev.kind == KeyKind.None {
             ev = my.pollEvent(-1);
+        };
+        return ev;
+    };
+
+    // Async twin of pollEvent, with identical semantics: a queued
+    // parser event is returned at once, a timeout with a dangling ESC
+    // pending resolves it as the Escape key, and no input within the
+    // timeout returns KeyKind.None. The difference is the wait itself:
+    // instead of occupying the calling thread in sys_poll, the task
+    // suspends on the runtime's async poll operation (the stdlib
+    // Socket.af waitReadyAsync pattern), so other tasks on the
+    // scheduler keep running while this one waits for a key.
+    // timeoutMs = -1 waits indefinitely; the per-wait kernel timeout
+    // is capped at 2147483647 ms, the same cap Socket's deadline
+    // handling applies.
+    async fn pollEventAsync(const i32 timeoutMs) -> KeyEvent {
+        if my.parser.hasEvent() return my.parser.nextEvent();
+        if timeoutMs == 0 return my.pollEvent(0);
+        mutable i64 wait = timeoutMs;
+        if wait < 0 wait = 2147483647;
+        if wait > 2147483647 wait = 2147483647;
+        const adr operation = NULL;
+        pause af_io_poll_begin(my.inFd, 1, wait, ?operation);
+        const i64 result = af_io_operation_result(operation);
+        af_io_operation_release(operation);
+        if result <= 0 {
+            my.parser.flushPending();
+            return my.parser.nextEvent();
+        };
+        u8[64] buf;
+        const i32 n = sys_read(my.inFd, buf, 64);
+        if n == 0 return new KeyEvent(KeyKind.Eof, 0);
+        if n < 0 return new KeyEvent(KeyKind.None, 0);
+        for mutable i32 i = 0; i < n; i = i + 1 {
+            // Same adr-cursor read as pollEvent (see the note there).
+            adr p = buf + i;
+            const u8 b = p as u8;
+            my.parser.feed(b as wrap i32);
+        };
+        return my.parser.nextEvent();
+    };
+
+    // Async twin of readEvent: suspend until a complete event is
+    // available, without occupying the scheduler thread meanwhile.
+    async fn readEventAsync() -> KeyEvent {
+        mutable KeyEvent ev = await my.pollEventAsync(-1);
+        while ev.kind == KeyKind.None {
+            ev = await my.pollEventAsync(-1);
         };
         return ev;
     };

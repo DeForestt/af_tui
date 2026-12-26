@@ -4,3 +4,5 @@
 /examples/menu/.cache/
 /src/main.af
 /demo.cfg
+/examples/async_probe/bin/
+/examples/async_probe/.cache/

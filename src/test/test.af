@@ -1,5 +1,7 @@
 .needs <std>
 .needs <test>
+.needs <asm>
+.needs <Async.gs>
 
 import {describe, it, assertEqual, assertTrue, summary} from "ATest" under test;
 import Terminal from "../mod";
@@ -20,6 +22,30 @@ fn byteAt(immutable adr buf, const i32 i) -> i32 {
 fn nextKind(immutable InputParser p) -> KeyKind {
     const KeyEvent ev = p.nextEvent();
     return ev.kind;
+};
+
+// Shared state for the pollEventAsync ticker proof: a task that
+// suspends on a 10 ms timer and counts. If a pollEventAsync wait
+// occupied the scheduler thread (the way sys_poll does), the count
+// could not advance while the wait was outstanding.
+mutable i32 asyncTicks = 0;
+mutable bool asyncTickerStop = false;
+
+async fn asyncTicker() -> void {
+    while !asyncTickerStop {
+        pause beginTimer(10);
+        asyncTicks = asyncTicks + 1;
+    };
+};
+
+async fn asyncWriter(const i32 fd, const i32 delayMs, immutable adr bytes, const i32 n) -> void {
+    pause beginTimer(delayMs);
+    sys_write(fd, bytes, n);
+};
+
+fn resetAsyncTicker() -> void {
+    asyncTicks = 0;
+    asyncTickerStop = false;
 };
 
 fn main() -> int {
@@ -232,6 +258,70 @@ fn main() -> int {
             test.assertEqual(32, s.charAt(0, 0));
             const uni_string frame = s.render();
             test.assertTrue(frame.contains(new uni_string("\e[2J")));
+        });
+    });
+
+    test.describe("Terminal pollEventAsync", fn () {
+        test.it("suspends while waiting: ticker advances, byte arrives", async fn () -> void {
+            resetAsyncTicker();
+            i32[2] fds;
+            sys_pipe(fds);
+            const i32 writeFd = fds[1];
+            Terminal term = new Terminal();
+            term.inFd = fds[0];
+            const let tickTask = spawn asyncTicker();
+            const let w = spawn asyncWriter(writeFd, 250, "x", 1);
+            const i32 before = asyncTicks;
+            KeyEvent ev = await term.pollEventAsync(-1);
+            const i32 during = asyncTicks - before;
+            await w;
+            asyncTickerStop = true;
+            await tickTask;
+            test.assertEqual(KeyKind.Char, ev.kind);
+            test.assertEqual(120, ev.code);
+            test.assertTrue(during >= 5);
+        });
+
+        test.it("returns Up for an arrow sequence", async fn () -> void {
+            i32[2] fds;
+            sys_pipe(fds);
+            const i32 writeFd = fds[1];
+            Terminal term = new Terminal();
+            term.inFd = fds[0];
+            const let w = spawn asyncWriter(writeFd, 120, "\e[A", 3);
+            KeyEvent ev = await term.pollEventAsync(-1);
+            await w;
+            test.assertEqual(KeyKind.Up, ev.kind);
+        });
+
+        test.it("times out with None on an empty pipe, in about the timeout", async fn () -> void {
+            resetAsyncTicker();
+            i32[2] fds;
+            sys_pipe(fds);
+            Terminal term = new Terminal();
+            term.inFd = fds[0];
+            const let tickTask = spawn asyncTicker();
+            const i32 before = asyncTicks;
+            KeyEvent ev = await term.pollEventAsync(50);
+            const i32 during = asyncTicks - before;
+            asyncTickerStop = true;
+            await tickTask;
+            test.assertEqual(KeyKind.None, ev.kind);
+            test.assertTrue(during >= 2);
+            test.assertTrue(during <= 30);
+        });
+
+        test.it("resolves a dangling ESC as Escape after a timeout", async fn () -> void {
+            i32[2] fds;
+            sys_pipe(fds);
+            const i32 writeFd = fds[1];
+            Terminal term = new Terminal();
+            term.inFd = fds[0];
+            sys_write(writeFd, "\e", 1);
+            KeyEvent first = await term.pollEventAsync(50);
+            test.assertEqual(KeyKind.None, first.kind);
+            KeyEvent second = await term.pollEventAsync(50);
+            test.assertEqual(KeyKind.Escape, second.kind);
         });
     });
 
