@@ -1,10 +1,13 @@
 # af_tui
 
-A small synchronous terminal UI library for AFlat — the TUI layer for
-the lowandslow.sh store, but usable by any AFlat program that talks to
-a terminal. No C shim, no libncurses: raw mode is done by hand with an
+A small terminal UI library for AFlat — the TUI layer for the
+lowandslow.sh store, but usable by any AFlat program that talks to a
+terminal. No C shim, no libncurses: raw mode is done by hand with an
 ioctl-by-declaration against glibc, and rendering is a cell-grid diff
-that writes one buffer per frame.
+that writes one buffer per frame. The core is synchronous; input
+waiting also comes in async twins (`pollEventAsync` /
+`readEventAsync`) that suspend the calling task instead of blocking
+the scheduler thread.
 
 ## What's in it
 
@@ -21,7 +24,15 @@ that writes one buffer per frame.
   `size()` returns a `WinSize`; `checkResize(screen)` polls the size
   and resizes the screen when it changed — resize is polled, there is
   deliberately no SIGWINCH handling in v1. `pollEvent(ms)` /
-  `readEvent()` read stdin through the parser.
+  `readEvent()` read stdin through the parser, occupying the calling
+  thread in `sys_poll` while they wait. Their async twins
+  `pollEventAsync(ms)` / `readEventAsync()` have identical semantics
+  (queued event first, dangling ESC resolved on timeout, `None` on a
+  bare timeout, `-1` waits indefinitely with the kernel timeout capped
+  at 2147483647 ms) but suspend the calling task on the runtime's
+  async poll operation — the stdlib `Socket.af` `waitReadyAsync`
+  pattern (`pause af_io_poll_begin(...)`) — so other tasks on the
+  scheduler keep running while a key is awaited.
 - **`Screen`** — a cell grid (char + `Style`: fg/bg 0–15 or -1 for
   default, bold, underline) with front/back buffers. `drawText()` /
   `setCell()` draw into the back buffer (clipped at the edges);
@@ -72,9 +83,15 @@ Free functions (`termiosMakeRaw`, `queryWinSize`, `packStyle`,
   Build with `aflat build` inside that directory and run `bin/a.out`
   in a real terminal. Its `src/af_tui/mod.af` is a symlink to the
   library, standing in for the installed layout.
-- Tests: `aflat test` in the package root (18 ATest cases: parser,
-  termios transform, grid/diff, resize, non-tty Terminal). Also passes
-  under `MALLOC_PERTURB_=165`.
+- Async probe: `examples/async_probe/` — points a `Terminal` at a
+  pipe and proves, with a 10 ms ticker task, that `pollEventAsync`
+  suspends rather than blocking the scheduler (ticker advanced 24
+  ticks during a 250 ms wait). Build with `aflat build` inside that
+  directory and run `bin/a.out`; exit code 0 means every check passed.
+- Tests: `aflat test` in the package root (22 ATest cases: parser,
+  termios transform, grid/diff, resize, non-tty Terminal, and the
+  `pollEventAsync` pipe/ticker tests). Also passes under
+  `MALLOC_PERTURB_=165`.
 
 ## Compiler friction found while building this (0.11.7)
 

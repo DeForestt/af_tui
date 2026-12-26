@@ -1,0 +1,127 @@
+.needs <std>
+.needs <asm>
+.needs <Async.gs>
+
+import {print} from "io" under io;
+import Terminal from "./af_tui/mod";
+import KeyEvent from "./af_tui/mod";
+import KeyKind from "./af_tui/mod";
+
+// Probe for Terminal.pollEventAsync. A Terminal is pointed at the read
+// end of a pipe (Terminal.inFd is public), a ticker task suspends on a
+// 10 ms timer and counts, and a writer task delivers bytes after a
+// delay. The decisive assertion is not just that the right event comes
+// back: the ticker count must advance while pollEventAsync is waiting,
+// which can only happen if the wait suspended the task instead of
+// occupying the scheduler thread the way sys_poll does.
+//
+// Run: aflat build && bin/a.out   (exit code 0 = all checks passed)
+
+mutable i32 probeTicks = 0;
+mutable bool probeStop = false;
+mutable i32 probeFailures = 0;
+
+fn check(const bool ok, immutable adr label) -> void {
+    if ok {
+        io.print(`ok - {label} end\n`);
+    } else {
+        probeFailures = probeFailures + 1;
+        io.print(`FAIL - {label} end\n`);
+    };
+};
+
+async fn ticker() -> void {
+    while !probeStop {
+        pause beginTimer(10);
+        probeTicks = probeTicks + 1;
+    };
+};
+
+async fn writer(const i32 fd, const i32 delayMs, immutable adr bytes, const i32 n) -> void {
+    pause beginTimer(delayMs);
+    sys_write(fd, bytes, n);
+};
+
+async fn drive() -> i32 {
+    i32[2] fds;
+    const i32 prc = sys_pipe(fds);
+    check(prc == 0, "pipe created");
+    const i32 readFd = fds[0];
+    const i32 writeFd = fds[1];
+
+    Terminal term = new Terminal();
+    term.inFd = readFd;
+
+    const let tickTask = spawn ticker();
+
+    // Phase A: a plain byte delivered after ~250 ms. pollEventAsync(-1)
+    // must return Char 'x', and the ticker must have advanced many
+    // times during the wait (scheduler stayed free).
+    const let w1 = spawn writer(writeFd, 250, "x", 1);
+    const i32 ticksBeforeA = probeTicks;
+    KeyEvent evA = await term.pollEventAsync(-1);
+    const i32 ticksDuringA = probeTicks - ticksBeforeA;
+    await w1;
+    check(evA.kind == KeyKind.Char, "async wait returns Char for plain byte");
+    check(evA.code == 120, "async wait returns the byte that was written");
+    io.print(`ticker advanced {ticksDuringA} ticks during the 250ms async wait\n`);
+    check(ticksDuringA >= 5, "ticker advanced while pollEventAsync waited");
+
+    // Phase B: an arrow sequence delivered after ~120 ms must come back
+    // as a single Up event.
+    const let w2 = spawn writer(writeFd, 120, "\e[A", 3);
+    KeyEvent evB = await term.pollEventAsync(-1);
+    await w2;
+    check(evB.kind == KeyKind.Up, "async wait returns Up for ESC [ A");
+
+    // Phase C: a 50 ms timeout on an empty pipe returns None, and the
+    // ticker clock shows it really waited (not an instant return, not
+    // a hang).
+    const i32 ticksBeforeC = probeTicks;
+    KeyEvent evC = await term.pollEventAsync(50);
+    const i32 ticksDuringC = probeTicks - ticksBeforeC;
+    check(evC.kind == KeyKind.None, "async timeout on empty pipe returns None");
+    io.print(`ticker advanced {ticksDuringC} ticks during the 50ms async timeout\n`);
+    check(ticksDuringC >= 2, "async timeout actually waited");
+    check(ticksDuringC <= 30, "async timeout did not hang");
+
+    // Phase D: a dangling ESC. The first poll reads the byte and has no
+    // complete event (None, ESC pending); the second poll times out and
+    // resolves the pending ESC as the Escape key — the sync semantics.
+    sys_write(writeFd, "\e", 1);
+    KeyEvent evD1 = await term.pollEventAsync(50);
+    check(evD1.kind == KeyKind.None, "dangling ESC alone yields no event yet");
+    KeyEvent evD2 = await term.pollEventAsync(50);
+    check(evD2.kind == KeyKind.Escape, "dangling ESC resolves to Escape on timeout");
+
+    // Phase E: bytes already queued in the parser are returned without
+    // needing another wait.
+    sys_write(writeFd, "yz", 2);
+    KeyEvent evE1 = await term.pollEventAsync(-1);
+    check(evE1.kind == KeyKind.Char, "queued bytes: first event is Char");
+    check(evE1.code == 121, "queued bytes: first event is y");
+    KeyEvent evE2 = await term.pollEventAsync(-1);
+    check(evE2.kind == KeyKind.Char, "queued bytes: second event is Char");
+    check(evE2.code == 122, "queued bytes: second event is z");
+
+    // Phase F: readEventAsync blocks (suspends) until an event lands.
+    const let w3 = spawn writer(writeFd, 120, "q", 1);
+    KeyEvent evF = await term.readEventAsync();
+    await w3;
+    check(evF.kind == KeyKind.Char, "readEventAsync returns Char");
+    check(evF.code == 113, "readEventAsync returns the byte that was written");
+
+    probeStop = true;
+    await tickTask;
+
+    if probeFailures == 0 {
+        io.print("async probe: all checks passed\n");
+        return 0;
+    };
+    io.print(`async probe: {probeFailures} check(s) failed end\n`);
+    return 1;
+};
+
+fn main() -> i32 {
+    return run drive();
+};
